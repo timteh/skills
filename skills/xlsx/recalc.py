@@ -9,8 +9,9 @@ import sys
 import subprocess
 import os
 import platform
+import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
-from openpyxl import load_workbook
 
 
 def setup_libreoffice_macro():
@@ -48,6 +49,126 @@ def setup_libreoffice_macro():
         return True
     except Exception:
         return False
+
+
+def parse_excel_xml(filename):
+    """
+    Parse Excel file using direct XML parsing (zipfile + ElementTree)
+    to count formulas and identify error cells.
+    Significantly faster than openpyxl for large files.
+    """
+    excel_errors = {'#VALUE!', '#DIV/0!', '#REF!', '#NAME?', '#NULL!', '#NUM!', '#N/A'}
+    error_details = {err: [] for err in excel_errors}
+    total_errors = 0
+    formula_count = 0
+
+    with zipfile.ZipFile(filename, 'r') as z:
+        # 1. Parse Shared Strings
+        shared_strings = []
+        if 'xl/sharedStrings.xml' in z.namelist():
+            with z.open('xl/sharedStrings.xml') as f:
+                context = ET.iterparse(f, events=('end',))
+                for event, elem in context:
+                    if elem.tag.endswith('si'):
+                        text_parts = []
+                        # iter() includes the element itself, so we check children
+                        for child in elem.iter():
+                            if child.tag.endswith('t') and child.text:
+                                text_parts.append(child.text)
+                        shared_strings.append("".join(text_parts))
+                        elem.clear()
+
+        # 2. Map Sheet Names to Filenames
+        sheet_names = {} # rId -> sheet_name
+        if 'xl/workbook.xml' in z.namelist():
+            with z.open('xl/workbook.xml') as f:
+                context = ET.iterparse(f, events=('end',))
+                for event, elem in context:
+                    if elem.tag.endswith('sheet'):
+                        name = elem.get('name')
+                        rid = None
+                        for k, v in elem.attrib.items():
+                            if k.endswith('id'):
+                                rid = v
+                                break
+                        if rid and name:
+                            sheet_names[rid] = name
+                    elem.clear()
+
+        sheet_filenames = {} # sheet_name -> filename
+        if 'xl/_rels/workbook.xml.rels' in z.namelist():
+            with z.open('xl/_rels/workbook.xml.rels') as f:
+                context = ET.iterparse(f, events=('end',))
+                for event, elem in context:
+                    if elem.tag.endswith('Relationship'):
+                        rid = elem.get('Id')
+                        target = elem.get('Target')
+                        if rid in sheet_names:
+                            if target.startswith('/'):
+                                fname = target[1:]
+                            else:
+                                fname = 'xl/' + target
+                            sheet_filenames[sheet_names[rid]] = fname
+                    elem.clear()
+
+        # 3. Parse Sheets
+        for sheet_name, sheet_file in sheet_filenames.items():
+            if sheet_file in z.namelist():
+                with z.open(sheet_file) as f:
+                    context = ET.iterparse(f, events=('end',))
+                    for event, elem in context:
+                        if elem.tag.endswith('c'): # cell
+                            coordinate = elem.get('r')
+                            cell_type = elem.get('t')
+
+                            # Check formula
+                            for child in elem:
+                                if child.tag.endswith('f'):
+                                    formula_count += 1
+                                    break
+
+                            val = None
+                            if cell_type == 'e': # Error type
+                                for child in elem:
+                                    if child.tag.endswith('v'):
+                                        val = child.text
+                                        break
+                                if val in excel_errors:
+                                    error_details[val].append(f"{sheet_name}!{coordinate}")
+                                    total_errors += 1
+
+                            elif cell_type == 's': # Shared string
+                                for child in elem:
+                                    if child.tag.endswith('v') and child.text:
+                                        try:
+                                            idx = int(child.text)
+                                            if idx < len(shared_strings):
+                                                val = shared_strings[idx]
+                                        except ValueError:
+                                            pass
+                                        break
+                                if val:
+                                    for err in excel_errors:
+                                        if err in val:
+                                            error_details[err].append(f"{sheet_name}!{coordinate}")
+                                            total_errors += 1
+                                            break
+
+                            elif cell_type == 'str': # Inline string (formula result)
+                                 for child in elem:
+                                    if child.tag.endswith('v'):
+                                        val = child.text
+                                        break
+                                 if val:
+                                    for err in excel_errors:
+                                        if err in val:
+                                            error_details[err].append(f"{sheet_name}!{coordinate}")
+                                            total_errors += 1
+                                            break
+
+                            elem.clear()
+
+    return total_errors, formula_count, error_details
 
 
 def recalc(filename, timeout=30):
@@ -98,29 +219,9 @@ def recalc(filename, timeout=30):
         else:
             return {'error': error_msg}
     
-    # Check for Excel errors in the recalculated file - scan ALL cells
+    # Check for Excel errors using optimized XML parsing
     try:
-        excel_errors = ['#VALUE!', '#DIV/0!', '#REF!', '#NAME?', '#NULL!', '#NUM!', '#N/A']
-        error_details = {err: [] for err in excel_errors}
-        total_errors = 0
-        
-        # Optimization: use read_only=True for faster parsing and lower memory usage
-        wb = load_workbook(filename, data_only=True, read_only=True)
-        try:
-            for sheet_name in wb.sheetnames:
-                ws = wb[sheet_name]
-                # Check ALL rows and columns - no limits
-                for row in ws.iter_rows():
-                    for cell in row:
-                        if cell.value is not None and isinstance(cell.value, str):
-                            for err in excel_errors:
-                                if err in cell.value:
-                                    location = f"{sheet_name}!{cell.coordinate}"
-                                    error_details[err].append(location)
-                                    total_errors += 1
-                                    break
-        finally:
-            wb.close()
+        total_errors, formula_count, error_details = parse_excel_xml(filename)
         
         # Build result summary
         result = {
@@ -136,19 +237,6 @@ def recalc(filename, timeout=30):
                     'count': len(locations),
                     'locations': locations[:20]  # Show up to 20 locations
                 }
-        
-        # Add formula count for context - also check ALL cells
-        formula_count = 0
-        wb_formulas = load_workbook(filename, data_only=False, read_only=True)
-        try:
-            for sheet_name in wb_formulas.sheetnames:
-                ws = wb_formulas[sheet_name]
-                for row in ws.iter_rows():
-                    for cell in row:
-                        if cell.value and isinstance(cell.value, str) and cell.value.startswith('='):
-                            formula_count += 1
-        finally:
-            wb_formulas.close()
         
         result['total_formulas'] = formula_count
         
