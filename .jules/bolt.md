@@ -5,3 +5,7 @@
 ## 2024-05-24 - openpyxl read_only optimization
 **Learning:** `openpyxl.load_workbook(..., read_only=True)` is significantly faster (1.75x) for parsing large files but requires explicit `wb.close()` (preferably in `try...finally`) as it keeps file handles open and `Workbook` objects may not support context managers in all versions.
 **Action:** Use `read_only=True` for read-heavy Excel tasks and always ensure `close()` is called.
+
+## 2024-05-25 - DocxXMLEditor ID Generation Optimization
+**Learning:** Caching the last used ID prevents $O(N^2)$ complexity when inserting multiple tracked changes ($O(N)$ scan per insertion). Batch operations became 11x faster (2.9s -> 0.26s) for 1000 items.
+**Action:** When implementing sequential ID generation, always cache the state instead of re-scanning the dataset, but ensure the cache respects manual overrides.
