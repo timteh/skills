@@ -71,9 +71,14 @@ class DocxXMLEditor(XMLEditor):
         self.rsid = rsid
         self.author = author
         self.initials = initials
+        self._next_change_id = None
 
     def _get_next_change_id(self):
         """Get the next available change ID by checking all tracked change elements."""
+        if self._next_change_id is not None:
+            self._next_change_id += 1
+            return self._next_change_id
+
         max_id = -1
         for tag in ("w:ins", "w:del"):
             elements = self.dom.getElementsByTagName(tag)
@@ -84,7 +89,8 @@ class DocxXMLEditor(XMLEditor):
                         max_id = max(max_id, int(change_id))
                     except ValueError:
                         pass
-        return max_id + 1
+        self._next_change_id = max_id + 1
+        return self._next_change_id
 
     def _ensure_w16du_namespace(self):
         """Ensure w16du namespace is declared on the root element."""
@@ -168,6 +174,15 @@ class DocxXMLEditor(XMLEditor):
             # Auto-assign w:id if not present
             if not elem.hasAttribute("w:id"):
                 elem.setAttribute("w:id", str(self._get_next_change_id()))
+            else:
+                # If id is present, update our counter if necessary to avoid collisions later
+                try:
+                    cid = int(elem.getAttribute("w:id"))
+                    if self._next_change_id is not None and cid >= self._next_change_id:
+                        self._next_change_id = cid + 1
+                except ValueError:
+                    pass
+
             if not elem.hasAttribute("w:author"):
                 elem.setAttribute("w:author", self.author)
             if not elem.hasAttribute("w:date"):
